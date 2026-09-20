@@ -177,6 +177,43 @@
   }
   #share-btn:hover { background: var(--ab-light) !important; }
 
+  .search-hint {
+    margin: -0.25rem 0 1rem;
+    font-size: 0.85rem;
+    color: var(--charcoal);
+    opacity: 0.55;
+  }
+
+  .search-hint em {
+    font-style: normal;
+    background: var(--cream);
+    border: 1px solid var(--beige);
+    padding: 0.05rem 0.35rem;
+    border-radius: 0.25rem;
+  }
+
+  .phrase-notice {
+    background: var(--bl-light);
+    border-left: 3px solid var(--bl-standard);
+    padding: 0.7rem 1rem;
+    border-radius: 0 0.4rem 0.4rem 0;
+    margin-bottom: 1.25rem;
+    font-size: 0.9rem;
+    line-height: 1.6;
+  }
+
+  mark {
+    background: var(--bl-light);
+    box-shadow: inset 0 -2px 0 var(--bl-standard);
+    color: inherit;
+    padding: 0 0.1rem;
+  }
+
+  .near-match {
+    color: var(--mb-dark);
+    font-weight: 500;
+  }
+
   .search-options {
     display: flex;
     gap: 0.75rem;
@@ -415,6 +452,11 @@
     <button id="share-btn" onclick="doShare()" style="display:none" title="Create shareable link">Share</button>
   </div>
 
+  <div class="search-hint">
+    Wrap a phrase in <em>"double quotes"</em> to find that exact wording.
+    Every quoted phrase must appear in the letter.
+  </div>
+
   <div class="search-options">
     <label for="mode">Mode:</label>
     <select id="mode">
@@ -552,17 +594,32 @@ async function doSearch() {
 
 function renderResults(d) {
   const el = document.getElementById('results');
+  const phrases = d.phrases || extractPhrases(d.query || '');
+
   if (!d.results || d.results.length === 0) {
-    el.innerHTML = '<div class="status">No results found for "' + esc(d.query) + '"</div>';
+    if (phrases.length) {
+      el.innerHTML = '<div class="status">No letter in the corpus contains ' +
+        phrases.map(p => '"' + esc(p) + '"').join(' and ') + '.' +
+        '<br><span style="font-size:0.9rem">Check the wording, or drop the quotes to search for a near match.</span></div>';
+    } else {
+      el.innerHTML = '<div class="status">No results found for "' + esc(d.query) + '"</div>';
+    }
     return;
   }
 
   const modeLabel = { semantic: 'Semantic', keyword: 'Keyword', hybrid: 'Hybrid' };
-  const html = d.results.map((r, i) => {
+  const notice = phrases.length
+    ? '<div class="phrase-notice">Exact wording: showing only letters containing ' +
+      phrases.map(p => '<strong>"' + esc(p) + '"</strong>').join(' and ') + '.</div>'
+    : '';
+
+  const html = notice + d.results.map((r, i) => {
     const url = r.permalink ? 'https://heavenletters.org/' + r.permalink : '#';
     const num = r.publish_number ? '#' + r.publish_number : '';
     const source = modeLabel[r.source] || r.source;
     const date = r.published_date ? r.published_date.slice(0, 10) : '';
+    const near = r.match_type === 'fragment'
+      ? ' <span class="near-match">near match</span>' : '';
 
     return '<div class="result">' +
       '<div class="result-header">' +
@@ -570,9 +627,9 @@ function renderResults(d) {
           esc(r.title || 'Heavenletter') + '</a></span>' +
         '<span class="result-number">' + esc(num) + '</span>' +
       '</div>' +
-      '<div class="result-excerpt">' + esc(r.excerpt || '') + '</div>' +
+      '<div class="result-excerpt">' + highlightPhrases(esc(r.excerpt || ''), phrases) + '</div>' +
       '<div class="result-meta">' +
-        '<span>' + esc(source) + '</span>' +
+        '<span>' + esc(source) + near + '</span>' +
         '<span>score: ' + r.score.toFixed(4) + '</span>' +
         (date ? '<span>' + esc(date) + '</span>' : '') +
         '<span>' + esc(d.embedding_backend || '') + '</span>' +
@@ -690,6 +747,32 @@ function esc(s) {
   const d = document.createElement('div');
   d.textContent = s;
   return d.innerHTML;
+}
+
+function extractPhrases(q) {
+  const out = [];
+  const re = /"([^"]*)"/g;
+  let m;
+  while ((m = re.exec(q)) !== null) {
+    const p = m[1].trim();
+    if (p) out.push(p);
+  }
+  return out;
+}
+
+// Wrap each phrase's first occurrence in <mark>. Operates on text that has
+// already been HTML-escaped, so phrase words are escaped before the regex is
+// built. Whitespace in the phrase matches any whitespace run.
+function highlightPhrases(escaped, phrases) {
+  let text = escaped;
+  for (const phrase of phrases) {
+    const words = phrase.split(/\s+/)
+      .filter(Boolean)
+      .map(w => esc(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    if (!words.length) continue;
+    text = text.replace(new RegExp(words.join('\\s+'), 'i'), m => '<mark>' + m + '</mark>');
+  }
+  return text;
 }
 </script>
 </body>

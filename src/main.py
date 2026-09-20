@@ -28,7 +28,13 @@ load_dotenv()  # Load .env for bare-uvicorn runs (Docker/compose env already set
 
 from .auth import LoginRequest, TokenResponse, login, require_auth
 from .embedder import AutoEmbedder, BGEBaseEmbedder, MiniLMEmbedder, get_embedder
-from .search import hybrid_search, keyword_search, semantic_search
+from .search import (
+    extract_phrases,
+    hybrid_search,
+    keyword_search,
+    phrase_filter_ids,
+    semantic_search,
+)
 from .store import DEFAULT_EMBEDDING_DIM, DocStore
 
 DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
@@ -142,6 +148,8 @@ class SearchResult(BaseModel):
     publish_number: Optional[int] = None
     published_date: Optional[str] = None
     excerpt: Optional[str] = None
+    # "exact" for a full match, "fragment" for a cascade near-match
+    match_type: Optional[str] = None
 
 
 class SearchResponse(BaseModel):
@@ -150,6 +158,9 @@ class SearchResponse(BaseModel):
     total_docs: int
     results: list[SearchResult]
     embedding_backend: str = "unknown"
+    # Double-quoted phrases in the query; non-empty means results are
+    # restricted to letters containing every phrase (issues #10, #11)
+    phrases: list[str] = []
 
 
 class AnalyzeRequest(BaseModel):
@@ -214,11 +225,19 @@ def api_search(
     # Determine which store to use for semantic search based on what's ingested
     primary_store = get_search_store(embedder)
 
+    phrases = extract_phrases(q)
+
     if mode == "semantic":
-        results = semantic_search(
-            primary_store, q, top_k=top,
-            embedder=embedder, fallback_store=local_store,
-        )
+        # Quoted phrases are a hard filter here too (issue #10).
+        allowed = phrase_filter_ids(primary_store, q)
+        if allowed is not None and not allowed:
+            results = []
+        else:
+            results = semantic_search(
+                primary_store, q, top_k=top,
+                embedder=embedder, fallback_store=local_store,
+                allowed_ids=allowed,
+            )
     elif mode == "keyword":
         results = keyword_search(vertex_store, q, top_k=top)
     else:
@@ -240,6 +259,7 @@ def api_search(
         total_docs=total,
         results=[SearchResponse._scrub(r) for r in results],
         embedding_backend=backend_used,
+        phrases=phrases,
     )
 
 
@@ -389,7 +409,7 @@ def api_share(req: ShareRequest, _user: str = Depends(require_auth)):
     slug = secrets.token_hex(4)  # 8-char random hex
 
     # Build a self-contained HTML page
-    results_html = _build_results_html(req.results, req.backend)
+    results_html = _build_results_html(req.results, req.backend, req.query)
     analysis_html = _build_analysis_html(req.analysis, req.sources)
 
     page = SHARE_TEMPLATE.format(
@@ -443,15 +463,35 @@ def _html_escape(s):
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
-def _build_results_html(results: list[dict], backend: str) -> str:
+def _highlight_phrases(escaped_text: str, phrases: list[str]) -> str:
+    """Wrap the first occurrence of each quoted phrase in <mark>.
+
+    Works on already-HTML-escaped text, so the pattern is built from the
+    escaped words. Whitespace in the phrase matches any whitespace run.
+    """
+    for phrase in phrases:
+        words = [re.escape(_html_escape(w)) for w in phrase.split()]
+        if not words:
+            continue
+        pattern = re.compile(r"\s+".join(words), re.IGNORECASE)
+        escaped_text, _ = pattern.subn(
+            lambda m: f"<mark>{m.group(0)}</mark>", escaped_text, count=1
+        )
+    return escaped_text
+
+
+def _build_results_html(results: list[dict], backend: str, query: str = "") -> str:
     if not results:
         return '<div class="status">No results</div>'
+    phrases = extract_phrases(query)
     parts = []
     for r in results:
         title = _html_escape(r.get("title", "Heavenletter"))
-        excerpt = _html_escape(r.get("excerpt", ""))
+        excerpt = _highlight_phrases(_html_escape(r.get("excerpt", "")), phrases)
         score = r.get("_score", r.get("score", 0))
         source = _html_escape(r.get("_source", ""))
+        if r.get("match_type") == "fragment":
+            source += " · near match"
         meta = r.get("metadata", {})
         pub_num = meta.get("publish_number", "")
         permalink = meta.get("permalink", "")
@@ -643,6 +683,7 @@ def _scrub(result: dict) -> SearchResult:
         publish_number=pn,
         published_date=meta.get("published_date"),
         excerpt=result.get("_excerpt"),
+        match_type=result.get("_match_type"),
     )
 
 SearchResponse._scrub = _scrub  # type: ignore

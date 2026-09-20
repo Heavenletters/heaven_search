@@ -18,7 +18,12 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from .embedder import AutoEmbedder, get_embedder
-from .search import hybrid_search, keyword_search, semantic_search
+from .search import (
+    hybrid_search,
+    keyword_search,
+    phrase_filter_ids,
+    semantic_search,
+)
 from .store import DEFAULT_EMBEDDING_DIM, DocStore
 
 
@@ -52,10 +57,15 @@ def cmd_search(args):
         return
 
     if args.mode == "semantic":
-        results = semantic_search(
-            primary_store, args.query, top_k=args.top,
-            embedder=embedder, fallback_store=local_store,
-        )
+        allowed = phrase_filter_ids(primary_store, args.query)
+        if allowed is not None and not allowed:
+            results = []
+        else:
+            results = semantic_search(
+                primary_store, args.query, top_k=args.top,
+                embedder=embedder, fallback_store=local_store,
+                allowed_ids=allowed,
+            )
     elif args.mode == "keyword":
         results = keyword_search(vertex_store, args.query, top_k=args.top)
     else:

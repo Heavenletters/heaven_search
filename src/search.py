@@ -13,17 +13,93 @@ from .embedder import AutoEmbedder, Embedder, get_embedder
 from .store import DocStore
 
 
+# ── Quoted phrases ─────────────────────────────────────────────────
+
+def extract_phrases(query: str) -> list[str]:
+    """Double-quoted spans of a query, trimmed, via the single source of
+    truth in DocStore (so parsing never drifts between modules)."""
+    return DocStore.extract_phrases(query)
+
+
+def phrase_pattern(phrase: str) -> re.Pattern:
+    """Case-insensitive, whitespace-tolerant pattern for a phrase."""
+    return re.compile(r"\s+".join(re.escape(w) for w in phrase.split()), re.IGNORECASE)
+
+
+def phrase_filter_ids(store: DocStore, query: str, limit: int = 5000) -> set[int] | None:
+    """Row IDs matching every quoted phrase, or None when nothing is quoted.
+
+    An empty set means the corpus does not contain the quoted string; callers
+    turn that into an empty result rather than a looser search.
+    """
+    phrases = extract_phrases(query)
+    if not phrases:
+        return None
+    return store.ids_matching_phrases(phrases, limit=limit)
+
+
+def _phrase_excerpt(content: str, phrases: list[str], max_length: int) -> str | None:
+    """Excerpt centred on the first verbatim phrase occurrence, or None."""
+    flat = re.sub(r"\s+", " ", content).strip()
+    low = flat.lower()
+
+    for phrase in phrases:
+        needle = re.sub(r"\s+", " ", phrase).strip().lower()
+        if not needle:
+            continue
+        idx = low.find(needle)
+        if idx == -1:
+            continue
+
+        end = idx + len(needle)
+        budget = max(max_length - len(needle), 40)
+        start = max(0, idx - budget // 2)
+        stop = min(len(flat), end + budget // 2)
+
+        # Extend to word boundaries so nothing is clipped mid-word.
+        while start > 0 and flat[start - 1].isalnum():
+            start -= 1
+        while stop < len(flat) and flat[stop].isalnum():
+            stop += 1
+
+        # Snug up to the start of the enclosing sentence when it is close by.
+        sentence_start = max(
+            flat.rfind(". ", 0, start),
+            flat.rfind("! ", 0, start),
+            flat.rfind("? ", 0, start),
+        )
+        if sentence_start != -1 and idx - sentence_start <= 120:
+            start = sentence_start + 2
+
+        excerpt = flat[start:stop].strip()
+        if start > 0:
+            excerpt = "…" + excerpt
+        if stop < len(flat):
+            excerpt += "…"
+        return excerpt
+
+    return None
+
+
 # ── Excerpt generation ──────────────────────────────────────────────
 
 def generate_excerpt(content: str, query: str, max_length: int = 300) -> str:
     """Extract the most relevant passage from content given a query.
 
     Strategy:
+      0. If the query quotes a phrase, centre the excerpt on its verbatim
+         occurrence (issue #9).
       1. Split content into sentences.
       2. Score each sentence by overlap with query terms.
       3. Return the best sentence ± surrounding context, up to max_length.
       4. Fall back to the first max_length chars if no good match.
     """
+    phrases = extract_phrases(query)
+    if phrases:
+        exact = _phrase_excerpt(content, phrases, max_length)
+        if exact:
+            return exact
+
     query_terms = set(re.findall(r"\w+", query.lower()))
     if not query_terms:
         return _truncate(content, max_length)
@@ -108,6 +184,7 @@ def semantic_search(
     min_score: float = 0.0,
     embedder: Embedder | None = None,
     fallback_store: DocStore | None = None,
+    allowed_ids: set[int] | None = None,
 ) -> list[dict]:
     """Embed query and return top-k documents by cosine similarity.
 
@@ -118,6 +195,9 @@ def semantic_search(
     If embedder is an AutoEmbedder with a healthy primary, uses the
     primary store's vectors. On primary failure, automatically falls
     back to the fallback store's vectors (local bge-base embeddings).
+
+    allowed_ids restricts scoring to those document row IDs — the hard
+    phrase filter used when the query quotes a phrase.
     """
     if embedder is None:
         embedder = get_embedder()
@@ -143,7 +223,20 @@ def semantic_search(
             f"store vector dim ({use_store.vectors.shape[1]})"
         )
 
-    scores = np.dot(use_store.vectors, q_vec)
+    if allowed_ids is not None:
+        # Hard filter: score only rows whose documents contain every quoted
+        # phrase. Row IDs are 1-based, vector row index is id - 1.
+        candidate_rows = np.fromiter(
+            (doc_id - 1 for doc_id in allowed_ids
+             if 0 < doc_id <= len(use_store.vectors)),
+            dtype=np.int64,
+        )
+        if candidate_rows.size == 0:
+            return []
+        scores = np.dot(use_store.vectors[candidate_rows], q_vec)
+    else:
+        candidate_rows = None
+        scores = np.dot(use_store.vectors, q_vec)
 
     if top_k >= len(scores):
         top_indices = np.argsort(scores)[::-1]
@@ -156,7 +249,9 @@ def semantic_search(
         score = float(scores[idx])
         if score < min_score:
             continue
-        doc = use_store.get_document(int(idx) + 1)  # internal IDs are 1-based; cast for SQLite
+        # internal IDs are 1-based; cast for SQLite
+        row_id = int(candidate_rows[idx]) + 1 if candidate_rows is not None else int(idx) + 1
+        doc = use_store.get_document(row_id)
         if doc:
             doc["_score"] = round(score, 4)
             doc["_source"] = "semantic"
@@ -176,13 +271,18 @@ def keyword_search(
 ) -> list[dict]:
     """FTS5 keyword search with fallback cascade for long queries.
 
-    If the full phrase query returns too few results, tries progressively
-    shorter sub-phrases to catch near-matches (e.g. misquoted citations).
-    Fragment results are scored lower than exact phrase matches.
+    If the full query returns too few results, tries progressively shorter
+    trailing sub-phrases to catch near-matches (e.g. misquoted citations).
+    Fragment results are scored lower and marked _match_type='fragment'.
+
+    An explicit "quoted phrase" is a promise of exactness, so the cascade
+    does not run for quoted queries: zero hits means the corpus does not
+    contain that wording, not that something looser should be substituted.
 
     Set force_phrase=True to require adjacency (phrase matching) regardless
     of special characters in the query. Used for fragment fallback searches.
     """
+    phrases = extract_phrases(query)
     results = store.keyword_search(query, limit=top_k, force_phrase=force_phrase)
     seen_ids = set()
     for r in results:
@@ -192,9 +292,10 @@ def keyword_search(
         r["_match_type"] = "exact"
         r["_excerpt"] = generate_excerpt(r["content"], query)
 
-    # Fallback cascade: if too few exact results, try shorter fragments
+    # Fallback cascade: if too few exact results, try shorter fragments.
+    # Skipped for quoted queries — see docstring.
     min_results = 3
-    if len(results) < min_results and len(query.split()) > 3:
+    if not phrases and len(results) < min_results and len(query.split()) > 3:
         fragments = _extract_fragments(query)
         for i, frag in enumerate(fragments):
             frag_results = store.keyword_search(frag, limit=top_k, force_phrase=True)
@@ -209,7 +310,7 @@ def keyword_search(
                         (1.0 / (abs(r.get("_rank", 1)) + 1)) * penalty, 4
                     )
                     r["_match_type"] = "fragment"
-                    r["_excerpt"] = generate_excerpt(r["content"], query)
+                    r["_excerpt"] = generate_excerpt(r["content"], frag)
                     results.append(r)
 
     return results
@@ -231,13 +332,26 @@ def hybrid_search(
 
     Uses dual vector stores with auto-failover: primary (Vertex) first,
     falls back to local (bge-base) on errors.
+
+    Quoted phrases are a hard requirement: only letters containing every
+    phrase are fused, so the default mode is exact when asked to be.
     """
     fetch_k = max(top_k * 3, 20)
 
+    phrases = extract_phrases(query)
+    allowed_ids = None
+    if phrases:
+        allowed_ids = store.ids_matching_phrases(phrases)
+        if not allowed_ids:
+            return []
+
     semantic_results = semantic_search(
-        store, query, top_k=fetch_k, embedder=embedder, fallback_store=fallback_store
+        store, query, top_k=fetch_k, embedder=embedder,
+        fallback_store=fallback_store, allowed_ids=allowed_ids,
     )
     keyword_results = keyword_search(store, query, top_k=fetch_k)
+    if allowed_ids is not None:
+        keyword_results = [r for r in keyword_results if r["id"] in allowed_ids]
 
     # Reciprocal Rank Fusion
     scores: dict[int, float] = {}
@@ -254,6 +368,10 @@ def hybrid_search(
         if has_exact_keyword
         else max(1 - semantic_weight, 0.6)
     )
+    if phrases:
+        # Candidates are already exact; give lexical rank real weight rather
+        # than treating the phrase match as a tie-breaker.
+        kw_weight = max(1 - semantic_weight, 0.5)
     sem_weight = 1.0 - kw_weight
 
     for rank, doc in enumerate(semantic_results):

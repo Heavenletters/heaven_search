@@ -8,6 +8,7 @@ Both Vertex (768-dim) and local bge-base (768-dim) share the same SQLite DB.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -216,43 +217,77 @@ class DocStore:
         row_map = {r["id"]: r for r in rows}
         return [_row_to_dict(row_map[rid]) for rid in row_ids if rid in row_map]
 
-    @staticmethod
-    def _sanitize_fts5_query(query: str) -> str:
-        """Escape FTS5-breaking characters so arbitrary text works.
+    _PHRASE_RE = re.compile(r'"([^"]*)"')
+    _FTS5_SYNTAX_CHARS = {'*', '"', '(', ')', "'"}
+    _TRAILING_PUNCT = '.!?,;:'
 
-        FTS5 has its own mini query language. Characters like * " ( )
-        and trailing sentence punctuation can cause syntax errors.
+    @classmethod
+    def extract_phrases(cls, query: str) -> list[str]:
+        """Return the double-quoted spans of a query as phrases.
 
-        If the query contains any dangerous characters, we wrap it in
-        double quotes (literal phrase). Otherwise we pass it through
-        as-is, preserving implicit-AND word matching for short queries
-        like "divine love" or "finding peace".
+        >>> DocStore.extract_phrases('"be still" "divine love"')
+        ['be still', 'divine love']
         """
-        stripped = query.strip()
+        return [p.strip() for p in cls._PHRASE_RE.findall(query) if p.strip()]
 
-        # Characters that will break FTS5 query parsing
-        fts5_syntax_chars = {'*', '"', '(', ')', "'"}
+    @staticmethod
+    def _quote_for_fts5(text: str) -> str:
+        """Wrap text in an FTS5 string literal, doubling any inner quotes."""
+        return '"' + text.replace('"', '""') + '"'
 
-        # Trailing sentence punctuation also breaks parsing
-        has_trailing_punct = stripped and stripped[-1] in '.!?,;:'
+    @classmethod
+    def _build_fts5_query(cls, query: str) -> str:
+        """Build an FTS5 query that honours explicit quoting.
 
-        has_dangerous = any(c in query for c in fts5_syntax_chars)
+        Double-quoted spans become phrase literals. Remaining bare words
+        become implicit-AND terms, quoted defensively when they contain
+        FTS5 syntax characters or trailing sentence punctuation (keeps the
+        issue #1 fix). Blanket-wrapping is gone, so `"be still" peace`
+        means the phrase AND the word, and several quoted phrases AND
+        together.
+        """
+        parts = [cls._quote_for_fts5(p) for p in cls.extract_phrases(query)]
 
-        if not has_dangerous and not has_trailing_punct:
-            return query
+        residual = cls._PHRASE_RE.sub(' ', query)
+        for word in residual.split():
+            bare = word.rstrip(cls._TRAILING_PUNCT)
+            if not bare:
+                continue
+            if any(c in bare for c in cls._FTS5_SYNTAX_CHARS):
+                parts.append(cls._quote_for_fts5(bare))
+            else:
+                parts.append(bare)
 
-        escaped = query.replace('"', '""')
-        return f'"{escaped}"'
+        return ' '.join(parts)
+
+    def ids_matching_phrases(
+        self, phrases: list[str], limit: int = 5000
+    ) -> set[int]:
+        """Row IDs of documents containing every phrase (AND).
+
+        Used as a hard filter by hybrid/semantic modes. Returns an empty
+        set when any phrase is absent, which callers treat as "no exact
+        match" rather than "fall back to something looser".
+        """
+        cleaned = [re.sub(r'\s+', ' ', p).strip() for p in phrases]
+        cleaned = [p for p in cleaned if p]
+        if not cleaned:
+            return set()
+        safe = ' '.join(self._quote_for_fts5(p) for p in cleaned)
+        rows = self.conn.execute(
+            "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ? LIMIT ?",
+            (safe, limit),
+        ).fetchall()
+        return {int(r[0]) for r in rows}
 
     def keyword_search(
         self, query: str, limit: int = 20, force_phrase: bool = False
     ) -> list[dict[str, Any]]:
         """FTS5 keyword search. Returns matching documents."""
         if force_phrase:
-            escaped = query.replace('"', '""')
-            safe_query = f'"{escaped}"'
+            safe_query = self._quote_for_fts5(query)
         else:
-            safe_query = self._sanitize_fts5_query(query)
+            safe_query = self._build_fts5_query(query)
         rows = self.conn.execute(
             """
             SELECT d.id, d.external_id, d.title, d.content, d.metadata, d.created_at,
