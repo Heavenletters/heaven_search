@@ -22,8 +22,12 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from dotenv import load_dotenv
+
+load_dotenv()  # Load .env for bare-uvicorn runs (Docker/compose env already set)
+
 from .auth import LoginRequest, TokenResponse, login, require_auth
-from .embedder import AutoEmbedder, get_embedder
+from .embedder import AutoEmbedder, BGEBaseEmbedder, MiniLMEmbedder, get_embedder
 from .search import hybrid_search, keyword_search, semantic_search
 from .store import DEFAULT_EMBEDDING_DIM, DocStore
 
@@ -67,8 +71,13 @@ def get_embedder_instance():
     if _embedder is None:
         vertex_store = get_vertex_store()
         local_store = get_local_store()
+        # Explicit EMBEDDING_BACKEND env wins (e.g. "local" = bge-base for
+        # query-time embedding against Vertex corpus vectors)
+        explicit = os.environ.get("EMBEDDING_BACKEND", "")
+        if explicit in ("vertex", "local", "minilm"):
+            _embedder = get_embedder(explicit)
         # If Vertex vectors exist, use auto (Vertex primary, local fallback)
-        if vertex_store.has_vectors and vertex_store.dim == 768:
+        elif vertex_store.has_vectors and vertex_store.dim == 768:
             _embedder = get_embedder("auto")
         # If only legacy MiniLM (384-dim) exists, use that directly
         elif local_store.has_vectors and local_store.dim == 384:
@@ -161,6 +170,30 @@ class AnalyzeResponse(BaseModel):
 
 # ── Routes ──────────────────────────────────────────────────────────
 
+def get_search_store(embedder) -> DocStore:
+    """Choose the corpus vector store whose vectors were embedded by the same
+    model as the query embedder. Cross-model cosine similarity is meaningless,
+    so bge-base queries must search bge-base corpus vectors, Vertex queries
+    search Vertex corpus vectors, etc."""
+    vertex_store = get_vertex_store()
+    local_store = get_local_store()
+
+    # bge-base and MiniLM queries search the local store (bge-base
+    # embeddings_local.npy or legacy MiniLM embeddings.npy respectively)
+    if isinstance(embedder, (BGEBaseEmbedder, MiniLMEmbedder)):
+        if local_store.has_vectors and local_store.dim == embedder.dim:
+            return local_store
+
+    # Vertex / AutoEmbedder: prefer Vertex corpus vectors
+    if vertex_store.has_vectors and vertex_store.dim == embedder.dim:
+        return vertex_store
+
+    # Dimension-compatible fallback
+    if local_store.has_vectors and local_store.dim == embedder.dim:
+        return local_store
+    return vertex_store
+
+
 @app.post("/auth/login", response_model=TokenResponse)
 def auth_login(req: LoginRequest):
     return login(req)
@@ -179,7 +212,7 @@ def api_search(
     total = vertex_store.count()
 
     # Determine which store to use for semantic search based on what's ingested
-    primary_store = vertex_store if vertex_store.has_vectors else local_store
+    primary_store = get_search_store(embedder)
 
     if mode == "semantic":
         results = semantic_search(
@@ -259,7 +292,7 @@ def api_analyze(
     vertex_store = get_vertex_store()
     local_store = get_local_store()
     embedder = get_embedder_instance()
-    primary_store = vertex_store if vertex_store.has_vectors else local_store
+    primary_store = get_search_store(embedder)
 
     results = hybrid_search(
         primary_store, req.query, top_k=req.top_k,

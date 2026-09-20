@@ -25,3 +25,6 @@ data/*
 .DS_Store
 Thumbs.db
 .letta/
+
+# pi-agent-memory
+.memory/
