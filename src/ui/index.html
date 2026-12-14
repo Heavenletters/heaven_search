@@ -111,6 +111,43 @@
     box-shadow: 0 0 0 3px var(--ab-light);
   }
 
+  /* password field with a show/hide toggle */
+  #login-screen .pw-wrap {
+    position: relative;
+    margin-bottom: 1.25rem;
+  }
+
+  #login-screen .pw-wrap input {
+    margin-bottom: 0;
+    padding-right: 4.75rem;
+  }
+
+  #login-screen .pw-toggle {
+    position: absolute;
+    right: 0.4rem;
+    top: 50%;
+    transform: translateY(-50%);
+    width: auto;
+    padding: 0.4rem 0.65rem;
+    background: transparent;
+    color: var(--charcoal);
+    opacity: 0.6;
+    font-size: 0.85rem;
+    font-weight: 500;
+    border-radius: 0.35rem;
+  }
+
+  #login-screen .pw-toggle:hover {
+    opacity: 1;
+    background: var(--beige);
+  }
+
+  #login-screen .pw-toggle:focus-visible {
+    outline: 2px solid var(--ab-standard);
+    outline-offset: 1px;
+    opacity: 1;
+  }
+
   #login-screen button {
     width: 100%;
     padding: 0.75rem;
@@ -434,9 +471,15 @@
 <div id="login-screen">
   <h2>Sign in</h2>
   <label for="username">Username</label>
-  <input type="text" id="username" placeholder="admin" autocomplete="username">
+  <input type="text" id="username" placeholder="Username" autocomplete="username"
+         onkeydown="if(event.key==='Enter')doLogin()">
   <label for="password">Password</label>
-  <input type="password" id="password" placeholder="Password" autocomplete="current-password">
+  <div class="pw-wrap">
+    <input type="password" id="password" placeholder="Password" autocomplete="current-password"
+           onkeydown="if(event.key==='Enter')doLogin()">
+    <button type="button" class="pw-toggle" id="pw-toggle" aria-label="Show password"
+            aria-pressed="false" onclick="togglePassword()">Show</button>
+  </div>
   <button onclick="doLogin()">Sign in</button>
   <div class="error" id="login-error"></div>
 </div>
@@ -446,7 +489,7 @@
   <span class="logout" onclick="doLogout()">sign out</span>
 
   <div class="search-bar">
-    <input type="text" id="query" placeholder="Search 6,617 Heavenletters…" 
+    <input type="text" id="query" placeholder="Search 6,620 Heavenletters…" 
            autofocus onkeydown="if(event.key==='Enter')doSearch()">
     <button id="search-btn" onclick="doSearch()">Search</button>
     <button id="share-btn" onclick="doShare()" style="display:none" title="Create shareable link">Share</button>
@@ -517,6 +560,22 @@ function showLogin() {
   document.getElementById('search-screen').style.display = 'none';
   localStorage.removeItem('hl_token');
   token = '';
+  // never leave a revealed password on the screen for the next person
+  const pw = document.getElementById('password');
+  const btn = document.getElementById('pw-toggle');
+  if (pw) { pw.type = 'password'; pw.value = ''; }
+  if (btn) { btn.textContent = 'Show'; btn.setAttribute('aria-pressed', 'false'); btn.setAttribute('aria-label', 'Show password'); }
+}
+
+function togglePassword() {
+  const input = document.getElementById('password');
+  const btn = document.getElementById('pw-toggle');
+  const showing = input.type === 'password';
+  input.type = showing ? 'text' : 'password';
+  btn.textContent = showing ? 'Hide' : 'Show';
+  btn.setAttribute('aria-pressed', String(showing));
+  btn.setAttribute('aria-label', showing ? 'Hide password' : 'Show password');
+  input.focus();
 }
 
 function showSearch() {
