@@ -14,6 +14,7 @@ import os
 import re
 from contextlib import asynccontextmanager
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -200,11 +201,20 @@ class AnalyzeRequest(BaseModel):
 
 class AnalyzeResponse(BaseModel):
     query: str
-    model: str
+    model: str                      # the model the API reports it used
+    requested_model: Optional[str] = None  # the name we asked for (may be an alias)
+    api: str = ""                   # the API that answered, e.g. "DeepSeek API (api.deepseek.com)"
     documents_retrieved: int
     tokens_used: Optional[int] = None
     analysis: str
     sources: list[dict] = []
+
+
+def analyze_api_label() -> str:
+    """A short human label for the chat-completions API that answers /analyze."""
+    host = urlparse(DEEPSEEK_BASE_URL).netloc or DEEPSEEK_BASE_URL
+    name = "DeepSeek API" if "deepseek" in host else "Chat Completions API"
+    return f"{name} ({host})"
 
 
 # ── Routes ──────────────────────────────────────────────────────────
@@ -394,6 +404,8 @@ def api_analyze(
         return AnalyzeResponse(
             query=req.query,
             model=req.model,
+            requested_model=req.model,
+            api=analyze_api_label(),
             documents_retrieved=0,
             analysis="No relevant documents found.",
         )
@@ -440,10 +452,15 @@ def api_analyze(
 
     choice = data["choices"][0]
     usage = data.get("usage", {})
+    # Report what the API says it ran, not just the name we sent: an alias
+    # like deepseek-v4-flash resolves to deepseek-flash.
+    resolved_model = data.get("model") or req.model
 
     return AnalyzeResponse(
         query=req.query,
-        model=req.model,
+        model=resolved_model,
+        requested_model=req.model,
+        api=analyze_api_label(),
         documents_retrieved=len(results),
         tokens_used=usage.get("total_tokens"),
         analysis=choice["message"]["content"],
