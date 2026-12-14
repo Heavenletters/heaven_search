@@ -82,6 +82,8 @@ class DocStore:
 
         self._conn: sqlite3.Connection | None = None
         self._vectors: np.ndarray | None = None
+        self._vec_file_key: tuple[int, int] | None = None
+        self.refresh_if_changed()
 
     # ── connection management ──────────────────────────────────────
 
@@ -126,7 +128,32 @@ class DocStore:
     def reload_vectors(self):
         """Force reload vectors from disk (after ingestion)."""
         self._vectors = None
+        self._vec_file_key = None
         return self.vectors
+
+    def refresh_if_changed(self) -> bool:
+        """Reload vectors and dimension when the .npy appeared or changed on disk.
+
+        A server started before the embedding run holds an empty matrix and the
+        default dimension; without this check semantic search would keep
+        refusing to run until a restart.
+        """
+        p = self.vec_path
+        if not p.exists() or p.stat().st_size == 0:
+            return False
+        st = p.stat()
+        key = (st.st_mtime_ns, st.st_size)
+        if self._vec_file_key == key:
+            return False
+        try:
+            arr = np.load(p, mmap_mode="r")
+        except (ValueError, OSError):
+            return False
+        if arr.ndim == 2 and arr.shape[1] > 0:
+            self.dim = int(arr.shape[1])
+        self._vectors = arr
+        self._vec_file_key = key
+        return True
 
     def save_vectors(self, vecs: np.ndarray):
         """Persist embedding matrix to disk."""

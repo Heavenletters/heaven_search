@@ -1,0 +1,3 @@
+# Local sentence-transformers backends (EMBEDDING_BACKEND=local|minilm|auto)
+# torch CPU wheel is ~200 MB, the model ~438 MB on first use.
+sentence-transformers>=3.0.0

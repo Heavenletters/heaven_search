@@ -19,7 +19,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.auth import hash_password
+
+def hash_password(password: str) -> str:
+    # imported lazily so --list works with stdlib only (no bcrypt, no jose)
+    from src.auth import hash_password as _hash
+    return _hash(password)
 
 ROLES = ("admin", "member")
 

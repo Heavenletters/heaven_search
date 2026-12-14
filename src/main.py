@@ -220,13 +220,16 @@ def get_search_store(embedder) -> DocStore | None:
     """
     if isinstance(embedder, OpenAIEmbedder):
         store = get_openai_store()
+        store.refresh_if_changed()
         return store if store.has_vectors and store.dim == embedder.dim else None
 
     local_store = get_local_store()
+    local_store.refresh_if_changed()
     if isinstance(embedder, (BGEBaseEmbedder, MiniLMEmbedder)):
         return local_store if local_store.has_vectors and local_store.dim == embedder.dim else None
 
     vertex_store = get_vertex_store()
+    vertex_store.refresh_if_changed()
     if isinstance(embedder, AutoEmbedder):
         if embedder.primary_healthy and vertex_store.has_vectors and vertex_store.dim == embedder.dim:
             return vertex_store
@@ -340,6 +343,7 @@ def api_get_document(
 def api_stats(_user: User = Depends(current_user)):
     def _vec_info(store: DocStore) -> dict:
         try:
+            store.refresh_if_changed()
             if store.has_vectors:
                 path = store.vec_path if store.vec_path.exists() else store._legacy_path
                 size_mb = round(path.stat().st_size / (1024 * 1024), 2)
