@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -474,7 +474,9 @@ import hashlib
 import secrets
 
 SHARED_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "shared")
+SAVED_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "saved")
 os.makedirs(SHARED_DIR, exist_ok=True)
+os.makedirs(SAVED_DIR, exist_ok=True)
 
 
 class ShareRequest(BaseModel):
@@ -531,17 +533,69 @@ def api_share(req: ShareRequest, _user: User = Depends(require_admin)):
     with open(path, "w") as f:
         f.write(page)
 
+    # Sidecar record: what was saved, when, and with which model. This is what
+    # the Saved list and the Markdown download read.
+    import json as _json
+    from datetime import datetime as _dt, timezone as _tz
+    record = {
+        "slug": slug,
+        "created_at": _dt.now(_tz.utc).isoformat(timespec="seconds"),
+        "query": req.query,
+        "mode": req.mode,
+        "backend": req.backend,
+        "model": req.model,
+        "requested_model": req.requested_model,
+        "api": req.api,
+        "analysis": req.analysis,
+        "sources": req.sources,
+        "results": req.results,
+    }
+    with open(os.path.join(SAVED_DIR, f"{slug}.json"), "w", encoding="utf-8") as f:
+        _json.dump(record, f, ensure_ascii=False, indent=1)
+
     base = public_base_url()
     url = f"{base}/share/{slug}" if base else f"/share/{slug}"
     return ShareResponse(url=url, slug=slug)
 
 
+@app.get("/saved")
+def api_saved(_user: User = Depends(current_user)):
+    """List saved searches/analyses, newest first (bearer required)."""
+    import json as _json
+    items = []
+    try:
+        names = sorted(os.listdir(SAVED_DIR), reverse=True)
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(SAVED_DIR, name), encoding="utf-8") as f:
+                rec = _json.load(f)
+        except Exception:
+            continue
+        items.append({
+            "slug": rec.get("slug"),
+            "url": f"/share/{rec.get('slug')}",
+            "query": rec.get("query", ""),
+            "created_at": rec.get("created_at", ""),
+            "model": rec.get("model", ""),
+            "mode": rec.get("mode", ""),
+            "has_analysis": bool(rec.get("analysis")),
+            "sources": len(rec.get("sources") or []),
+        })
+    items.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+    return {"saved": items}
+
+
 @app.get("/share/{slug}")
-def api_get_share(request: Request, slug: str):
-    """Serve a previously shared permalink.
+def api_get_share(request: Request, slug: str, format: str = "html"):
+    """Serve a previously saved permalink, as HTML or as Markdown.
 
     Public when SHARE_PUBLIC is not "0". With SHARE_PUBLIC=0 a bearer token is
-    required, so a test deployment can keep its shared pages private.
+    required, so a test deployment can keep its saved pages private.
+    `?format=md` returns the saved analysis as a Markdown file for download.
     """
     if os.environ.get("SHARE_PUBLIC", "1") == "0":
         auth = request.headers.get("authorization", "") if request else ""
@@ -549,15 +603,87 @@ def api_get_share(request: Request, slug: str):
         from .auth import API_KEY, ALLOW_STATIC_KEY, verify_token
         ok = bool(token) and ((ALLOW_STATIC_KEY and API_KEY and token == API_KEY) or verify_token(token))
         if not ok:
-            raise HTTPException(status_code=401, detail="Authentication required for shared pages")
+            raise HTTPException(status_code=401, detail="Authentication required for saved pages")
     # Sanitize slug to prevent path traversal
     safe = ''.join(c for c in slug if c.isalnum())
     if safe != slug:
         raise HTTPException(status_code=404, detail="Not found")
+    if format == "md":
+        import json as _json
+        rec_path = os.path.join(SAVED_DIR, f"{safe}.json")
+        if not os.path.isfile(rec_path):
+            raise HTTPException(status_code=404, detail="Not found")
+        with open(rec_path, encoding="utf-8") as f:
+            rec = _json.load(f)
+        md = _saved_markdown(rec)
+        filename = _slugify(rec.get("query", "heavenletter")) + ".md"
+        return Response(
+            content=md,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
     path = os.path.join(SHARED_DIR, f"{safe}.html")
     if not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="Not found")
     return FileResponse(path)
+
+
+def _slugify(text: str, limit: int = 60) -> str:
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", (text or "").strip().lower()).strip("-")
+    return (s[:limit].rstrip("-") or "heavenletter")
+
+
+def _saved_markdown(rec: dict) -> str:
+    """The saved search/analysis as a standalone Markdown document."""
+    lines = ["---",
+             f"query: {json_dumps_plain(rec.get('query', ''))}",
+             f"saved_at: {rec.get('created_at', '')}",
+             f"mode: {rec.get('mode', '')}"]
+    if rec.get("model"):
+        lines.append(f"model: {rec['model']}")
+    if rec.get("requested_model") and rec.get("requested_model") != rec.get("model"):
+        lines.append(f"requested_model: {rec['requested_model']}")
+    if rec.get("api"):
+        lines.append(f"api: {rec['api']}")
+    lines += ["---", "", f"# {rec.get('query', 'Heavenletters search')}", ""]
+
+    if rec.get("analysis"):
+        via = rec.get("model", "")
+        if rec.get("api"):
+            via = f"{via} · {rec['api']}" if via else rec["api"]
+        if via:
+            lines += [f"_Analysis via {via}_", ""]
+        lines += [rec["analysis"].strip(), ""]
+
+    sources = rec.get("sources") or []
+    if sources:
+        lines.append("## Sources")
+        lines.append("")
+        for s in sources:
+            num = s.get("publish_number", "")
+            title = s.get("title", "")
+            link = f"https://heavenletters.org/{s['permalink']}" if s.get("permalink") else ""
+            lines.append(f"- Heavenletter #{num}: {title}" + (f" — {link}" if link else ""))
+        lines.append("")
+
+    results = rec.get("results") or []
+    if results:
+        lines.append("## Results")
+        lines.append("")
+        for r in results:
+            meta = r.get("metadata") or {}
+            num = meta.get("publish_number", "")
+            title = r.get("title", "Heavenletter")
+            link = f"https://heavenletters.org/{meta['permalink']}" if meta.get("permalink") else ""
+            lines.append(f"- #{num} {title}" + (f" — {link}" if link else ""))
+        lines.append("")
+    return "\n".join(lines)
+
+
+def json_dumps_plain(value) -> str:
+    """A YAML-safe double-quoted scalar."""
+    import json as _json
+    return _json.dumps(str(value), ensure_ascii=False)
 
 
 @app.get("/health")

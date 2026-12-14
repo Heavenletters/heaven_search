@@ -7,7 +7,30 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,600;0,700;1,400&family=Lexend:wght@300;400;500;600&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js">
+// ═══ Saved searches and analyses ════════════════════════════════════
+async function toggleSaved() {
+  const panel = document.getElementById('saved-panel');
+  if (panel.style.display !== 'none') { panel.style.display = 'none'; return; }
+  panel.style.display = 'block';
+  panel.innerHTML = '<div class="saved-meta">Loading saved items...</div>';
+  try {
+    const r = await fetch(API + '/saved', { headers: { 'Authorization': 'Bearer ' + token } });
+    if (!r.ok) throw new Error((await r.json()).detail || ('Failed (' + r.status + ')'));
+    const d = await r.json();
+    const items = d.saved || [];
+    if (!items.length) { panel.innerHTML = '<div class="saved-meta">Nothing saved yet. Run a search and press Save.</div>'; return; }
+    panel.innerHTML = items.map(it => {
+      const date = (it.created_at || '').slice(0, 16).replace('T', ' ');
+      const what = (it.query || '(no query)') + (it.has_analysis ? ' · analysis' : '');
+      return '<div class="saved-row"><a href="' + esc(it.url) + '" target="_blank">' + esc(what) + '</a>' +
+        '<span class="saved-meta">' + esc(date) + (it.model ? ' · ' + esc(it.model) : '') + '</span></div>';
+    }).join('');
+  } catch(e) {
+    panel.innerHTML = '<div class="saved-meta">' + esc(e.message) + '</div>';
+  }
+}
+</script>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   
@@ -433,6 +456,35 @@
     font-family: 'Lexend', sans-serif;
   }
   .logout:hover { color: var(--mb-standard); }
+  .saved-link {
+    position: absolute;
+    top: 1.25rem;
+    right: 6.5rem;
+    font-size: 0.9rem;
+    color: var(--beige);
+    cursor: pointer;
+    font-family: 'Lexend', sans-serif;
+  }
+  .saved-link:hover { color: var(--ab-standard); }
+  #saved-panel {
+    background: var(--white);
+    border: 1px solid var(--beige);
+    border-radius: 0.6rem;
+    padding: 0.75rem 1rem;
+    margin-bottom: 1rem;
+    font-size: 0.95rem;
+  }
+  #saved-panel .saved-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.35rem 0;
+    border-bottom: 1px solid var(--cream);
+  }
+  #saved-panel .saved-row:last-child { border-bottom: none; }
+  #saved-panel a { color: var(--ab-standard); text-decoration: none; }
+  #saved-panel a:hover { text-decoration: underline; }
+  #saved-panel .saved-meta { color: var(--charcoal); opacity: 0.6; font-size: 0.8rem; white-space: nowrap; }
 
   /* ── Spinner ────────────────────────────────────────── */
   .spinner {
@@ -501,13 +553,15 @@
 
 <!-- ═══ Search Screen ══════════════════════════════════════════════ -->
 <div id="search-screen">
+  <span class="saved-link" onclick="toggleSaved()" title="Saved searches and analyses">saved</span>
   <span class="logout" onclick="doLogout()">sign out</span>
+  <div id="saved-panel" style="display:none"></div>
 
   <div class="search-bar">
     <input type="text" id="query" placeholder="Search 6,620 Heavenletters…" 
            autofocus onkeydown="if(event.key==='Enter')doSearch()">
     <button id="search-btn" onclick="doSearch()">Search</button>
-    <button id="share-btn" onclick="doShare()" style="display:none" title="Create shareable link">Share</button>
+    <button id="share-btn" onclick="doShare()" style="display:none" title="Save this search and analysis">Save</button>
   </div>
 
   <div class="search-hint">
@@ -775,7 +829,7 @@ function toggleAnalyze() {}
 async function doShare() {
   if (!lastResults) return;
   const btn = document.getElementById('share-btn');
-  btn.textContent = 'Sharing…';
+  btn.textContent = 'Saving…';
   btn.style.opacity = '0.7';
 
   try {
@@ -807,15 +861,15 @@ async function doShare() {
       await navigator.clipboard.writeText(url);
       copied = true;
     } catch (e) { copied = false; }
-    showShareToast(url, copied);
+    showShareToast(url, copied, '', url + '?format=md');
   } catch(e) {
-    btn.textContent = 'Share';
+    btn.textContent = 'Save';
     btn.style.opacity = '1';
-    showShareToast('', false, e.message || 'Share failed');
+    showShareToast('', false, e.message || 'Save failed');
   }
 }
 
-function showShareToast(url, copied, error) {
+function showShareToast(url, copied, error, mdUrl) {
   const old = document.querySelector('.share-toast');
   if (old) old.remove();
 
@@ -833,19 +887,26 @@ function showShareToast(url, copied, error) {
                                      : 'Copy this link (clipboard is unavailable over http)') + '</div>';
     const input = toast.querySelector('input');
     if (input) { input.focus(); input.select(); }
+    if (mdUrl) {
+      const acts = document.createElement('div');
+      acts.className = 'msg';
+      acts.innerHTML = '<a href="' + esc(url) + '" target="_blank">open</a> · ' +
+        '<a href="' + esc(mdUrl) + '">download .md</a>';
+      toast.appendChild(acts);
+    }
   }
   document.body.appendChild(toast);
 
   const btn = document.getElementById('share-btn');
-  if (!error) { btn.textContent = '✓ Shared'; }
+  if (!error) { btn.textContent = '✓ Saved'; }
   btn.style.opacity = '1';
 
   setTimeout(() => {
     toast.style.opacity = '0';
     toast.style.transition = 'opacity 0.3s';
     setTimeout(() => toast.remove(), 300);
-    btn.textContent = 'Share';
-  }, 9000);
+    btn.textContent = 'Save';
+  }, 12000);
 }
 
 // ═══ Helpers ═══════════════════════════════════════════════════════
@@ -880,6 +941,29 @@ function highlightPhrases(escaped, phrases) {
     text = text.replace(new RegExp(words.join('\\s+'), 'i'), m => '<mark>' + m + '</mark>');
   }
   return text;
+}
+
+// ═══ Saved searches and analyses ════════════════════════════════════
+async function toggleSaved() {
+  const panel = document.getElementById('saved-panel');
+  if (panel.style.display !== 'none') { panel.style.display = 'none'; return; }
+  panel.style.display = 'block';
+  panel.innerHTML = '<div class="saved-meta">Loading saved items...</div>';
+  try {
+    const r = await fetch(API + '/saved', { headers: { 'Authorization': 'Bearer ' + token } });
+    if (!r.ok) throw new Error((await r.json()).detail || ('Failed (' + r.status + ')'));
+    const d = await r.json();
+    const items = d.saved || [];
+    if (!items.length) { panel.innerHTML = '<div class="saved-meta">Nothing saved yet. Run a search and press Save.</div>'; return; }
+    panel.innerHTML = items.map(it => {
+      const date = (it.created_at || '').slice(0, 16).replace('T', ' ');
+      const what = (it.query || '(no query)') + (it.has_analysis ? ' · analysis' : '');
+      return '<div class="saved-row"><a href="' + esc(it.url) + '" target="_blank">' + esc(what) + '</a>' +
+        '<span class="saved-meta">' + esc(date) + (it.model ? ' · ' + esc(it.model) : '') + '</span></div>';
+    }).join('');
+  } catch(e) {
+    panel.innerHTML = '<div class="saved-meta">' + esc(e.message) + '</div>';
+  }
 }
 </script>
 </body>
