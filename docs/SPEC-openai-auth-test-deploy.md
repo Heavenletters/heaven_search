@@ -214,3 +214,37 @@ for the letters.
 - Public self-service signup, password reset by email, OAuth.
 - A public share gallery. Existing `/share/{slug}` pages keep working; whether
   they stay open is a separate call.
+
+## Part D: the d5 corpus re-export (added 2026-12-14)
+
+The 6,620-letter corpus was stale. The d5 site has moved on: new formatting and
+fixes. The corpus is rebuilt from the d5 database, not topped up.
+
+`scripts/export_d5_corpus.py` reads the published English letters from the
+Drupal 5 database and writes ingest batches plus a manifest. Verified against
+the running d5 database on 2026-12-14:
+
+| | |
+|---|---|
+| Letters | 6,620 published English (6,628 exist, 8 unpublished) |
+| Schema | `localizernode.language = 'eng'` (the older exporter uses `locale`) |
+| Changed vs the old corpus (after whitespace normalisation) | 602 of 6,619 |
+| Titles changed | 18 |
+| Metadata changed (publish number / date / permalink) | 64 |
+| One letter replaced | publish #3585 is now nid 21486, was 21093 |
+| Source warning | nid 6526 has a raw `<?php` fragment in its body |
+
+The "changes" are largely formatting: 470 bodies now carry inline HTML (links,
+`em`, `strong`, `span`, `cite`, `blockquote`), and the old corpus never had any.
+The exporter strips tags to the text a reader sees and keeps the link targets in
+`metadata.links`. It also decodes entities (`Poof&#33;` becomes `Poof!`) and
+normalises line endings to LF. A small number are real text edits (a sentence
+removed in #9392, a double space fixed in #8913).
+
+Because the corpus changes shape, it is a **rebuild into a fresh data directory**
+(the old `docs.db` is not appended to), so the removed nid disappears and the
+replacement gets a clean row.
+
+Acceptance: the export manifest's count is 6,620, the corpus checksum is stable
+across two runs, every batch ingests, and `embeddings_openai.npy` has one row
+per document in the same order.

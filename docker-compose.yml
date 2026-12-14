@@ -7,34 +7,50 @@ services:
     volumes:
       # Persist the database and embeddings between restarts
       - ./data:/app/data
-      # Password file — avoids docker-compose $ escaping issues
-      - ./admin_password_hash:/run/secrets/admin_password_hash:ro
+      # Accounts file (JSON with bcrypt hashes). Must EXIST before `up`:
+      # a missing bind-mount target is created as a directory and the server
+      # then fails to read it. Create it with scripts/hash_password.py.
+      - ${USERS_HOST_PATH:-./users.json}:/run/secrets/users.json:ro
     environment:
-      # Auth — set these!
+      # Auth
+      - HEAVEN_JWT_SECRET=${HEAVEN_JWT_SECRET:-}
+      - USERS_FILE=/run/secrets/users.json
+      - HEAVEN_TOKEN_HOURS=${HEAVEN_TOKEN_HOURS:-24}
       - HEAVEN_API_KEY=${HEAVEN_API_KEY:-}
-      - HEAVEN_JWT_SECRET=${HEAVEN_JWT_SECRET:-change-me-in-production}
-      - HEAVEN_ADMIN_USER=${HEAVEN_ADMIN_USER:-admin}
-      - HEAVEN_ADMIN_PASSWORD_HASH=${HEAVEN_ADMIN_PASSWORD_HASH:-}
-      # Or mount a password file to avoid $ escaping in docker-compose
-      - HEAVEN_ADMIN_PASSWORD_FILE=/run/secrets/admin_password_hash
+      - ALLOW_STATIC_API_KEY=${ALLOW_STATIC_API_KEY:-0}
       # Embedding backend
-      - EMBEDDING_BACKEND=${EMBEDDING_BACKEND:-auto}
+      - EMBEDDING_BACKEND=${EMBEDDING_BACKEND:-openai}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_EMBED_MODEL=${OPENAI_EMBED_MODEL:-text-embedding-3-large}
+      - OPENAI_EMBED_DIM=${OPENAI_EMBED_DIM:-1024}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com/v1}
       - VERTEX_API_KEY=${VERTEX_API_KEY:-${VERTEX_AI_API_KEY:-}}
       - VERTEX_PROJECT=${VERTEX_PROJECT:-}
+      # Analysis endpoint
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      - ANALYZE_MODEL=${ANALYZE_MODEL:-deepseek-v4-flash}
+      # Access limits
+      - RATE_SEARCH_PER_MIN=${RATE_SEARCH_PER_MIN:-120}
+      - RATE_ANALYZE_PER_HOUR=${RATE_ANALYZE_PER_HOUR:-10}
+      - SHARE_PUBLIC=${SHARE_PUBLIC:-1}
       # CORS
       - CORS_ORIGINS=${CORS_ORIGINS:-*}
     restart: unless-stopped
-    # Resource limits for old hardware
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
     deploy:
       resources:
         limits:
           memory: 2G
         reservations:
-          memory: 512M
+          memory: 256M
 
 networks:
   default:
-    name: docker_backend
+    name: ${DOCKER_NETWORK:-docker_backend}
     external: true

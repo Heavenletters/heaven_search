@@ -2,6 +2,9 @@
 sentence-transformers>=3.0.0
 numpy>=1.24.0
 
+# Database (d5 export)
+pymysql>=1.1.0
+
 # API
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0

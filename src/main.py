@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,8 +26,15 @@ from dotenv import load_dotenv
 
 load_dotenv()  # Load .env for bare-uvicorn runs (Docker/compose env already set)
 
-from .auth import LoginRequest, TokenResponse, login, require_auth
-from .embedder import AutoEmbedder, BGEBaseEmbedder, MiniLMEmbedder, get_embedder
+from .auth import (
+    LoginRequest, TokenResponse, User, analyze_limiter, create_access_token,
+    current_user, enforce, login, require_admin, require_auth, search_limiter,
+    validate_auth_config,
+)
+from .embedder import (
+    AutoEmbedder, BGEBaseEmbedder, MiniLMEmbedder, OpenAIEmbedder, get_embedder,
+    get_dim,
+)
 from .search import (
     extract_phrases,
     hybrid_search,
@@ -52,43 +59,60 @@ ANALYZE_SYSTEM_PROMPT = os.environ.get(
     ),
 )
 
-# Dual stores: share the same SQLite DB, different .npy vector files
-_vertex_store: DocStore | None = None
-_local_store: DocStore | None = None
+# Stores by vector suffix. Each backend has its own .npy over the same docs.db.
+_stores: dict[str, DocStore] = {}
 _embedder = None
+
+BACKEND_SUFFIX = {"vertex": "vertex", "openai": "openai", "local": "local", "minilm": "local"}
+
+
+def get_store(suffix: str) -> DocStore:
+    if suffix not in _stores:
+        _stores[suffix] = DocStore("data", dim=DEFAULT_EMBEDDING_DIM, vec_suffix=suffix)
+    return _stores[suffix]
 
 
 def get_vertex_store() -> DocStore:
-    global _vertex_store
-    if _vertex_store is None:
-        _vertex_store = DocStore("data", dim=DEFAULT_EMBEDDING_DIM, vec_suffix="vertex")
-    return _vertex_store
+    return get_store("vertex")
 
 
 def get_local_store() -> DocStore:
-    global _local_store
-    if _local_store is None:
-        _local_store = DocStore("data", dim=DEFAULT_EMBEDDING_DIM, vec_suffix="local")
-    return _local_store
+    return get_store("local")
+
+
+def get_openai_store() -> DocStore:
+    return get_store("openai")
+
+
+def active_backend_name() -> str:
+    """The backend the configured embedder is expected to be, by type."""
+    embedder = get_embedder_instance()
+    if isinstance(embedder, OpenAIEmbedder):
+        return "openai"
+    if isinstance(embedder, BGEBaseEmbedder):
+        return "local"
+    if isinstance(embedder, MiniLMEmbedder):
+        return "minilm"
+    if isinstance(embedder, AutoEmbedder):
+        return "vertex" if embedder.primary_healthy else "local"
+    return "vertex"
 
 
 def get_embedder_instance():
     global _embedder
     if _embedder is None:
-        vertex_store = get_vertex_store()
-        local_store = get_local_store()
-        # Explicit EMBEDDING_BACKEND env wins (e.g. "local" = bge-base for
-        # query-time embedding against Vertex corpus vectors)
         explicit = os.environ.get("EMBEDDING_BACKEND", "")
-        if explicit in ("vertex", "local", "minilm"):
+        # Explicit choice wins. `openai` is a full backend: no silent fallback to
+        # a different model, because vectors from two models cannot be compared.
+        if explicit in ("vertex", "local", "minilm", "openai"):
             _embedder = get_embedder(explicit)
-        # If Vertex vectors exist, use auto (Vertex primary, local fallback)
-        elif vertex_store.has_vectors and vertex_store.dim == 768:
+        # No explicit setting: use whichever vector store is populated.
+        elif get_openai_store().has_vectors:
+            _embedder = get_embedder("openai")
+        elif get_vertex_store().has_vectors and get_vertex_store().dim == 768:
             _embedder = get_embedder("auto")
-        # If only legacy MiniLM (384-dim) exists, use that directly
-        elif local_store.has_vectors and local_store.dim == 384:
+        elif get_local_store().has_vectors and get_local_store().dim == 384:
             _embedder = get_embedder("minilm")
-        # Fall back to configured backend
         else:
             _embedder = get_embedder()
     return _embedder
@@ -96,14 +120,18 @@ def get_embedder_instance():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    get_vertex_store()
-    get_local_store()
+    warnings = validate_auth_config()
+    for w in warnings:
+        print(f"[auth] WARNING: {w}")
+    for suffix in ("vertex", "local", "openai"):
+        try:
+            get_store(suffix)
+        except Exception as e:
+            print(f"[store] {suffix} not loaded: {e}")
     get_embedder_instance()
     yield
-    if _vertex_store:
-        _vertex_store.close()
-    if _local_store:
-        _local_store.close()
+    for s in _stores.values():
+        s.close()
 
 
 app = FastAPI(
@@ -181,28 +209,49 @@ class AnalyzeResponse(BaseModel):
 
 # ── Routes ──────────────────────────────────────────────────────────
 
-def get_search_store(embedder) -> DocStore:
+def get_search_store(embedder) -> DocStore | None:
     """Choose the corpus vector store whose vectors were embedded by the same
     model as the query embedder. Cross-model cosine similarity is meaningless,
-    so bge-base queries must search bge-base corpus vectors, Vertex queries
-    search Vertex corpus vectors, etc."""
-    vertex_store = get_vertex_store()
+    so bge-base queries must search bge-base corpus vectors, OpenAI queries
+    search OpenAI corpus vectors, etc.
+
+    Returns None when no store matches the embedder's model and dimension: the
+    caller must answer 503, not search an unrelated vector space.
+    """
+    if isinstance(embedder, OpenAIEmbedder):
+        store = get_openai_store()
+        return store if store.has_vectors and store.dim == embedder.dim else None
+
     local_store = get_local_store()
-
-    # bge-base and MiniLM queries search the local store (bge-base
-    # embeddings_local.npy or legacy MiniLM embeddings.npy respectively)
     if isinstance(embedder, (BGEBaseEmbedder, MiniLMEmbedder)):
-        if local_store.has_vectors and local_store.dim == embedder.dim:
-            return local_store
+        return local_store if local_store.has_vectors and local_store.dim == embedder.dim else None
 
-    # Vertex / AutoEmbedder: prefer Vertex corpus vectors
+    vertex_store = get_vertex_store()
+    if isinstance(embedder, AutoEmbedder):
+        if embedder.primary_healthy and vertex_store.has_vectors and vertex_store.dim == embedder.dim:
+            return vertex_store
+        return local_store if local_store.has_vectors and local_store.dim == embedder.dim else None
+
     if vertex_store.has_vectors and vertex_store.dim == embedder.dim:
         return vertex_store
-
-    # Dimension-compatible fallback
     if local_store.has_vectors and local_store.dim == embedder.dim:
         return local_store
-    return vertex_store
+    return None
+
+
+def semantic_unavailable_reason(embedder) -> str | None:
+    """Why semantic search cannot answer right now, or None when it can."""
+    if isinstance(embedder, OpenAIEmbedder) and not embedder.available:
+        return "OpenAI embedder has no OPENAI_API_KEY configured"
+    if isinstance(embedder, AutoEmbedder) and not embedder.primary_healthy:
+        # the fallback may still answer if local vectors exist
+        store = get_search_store(embedder)
+        if store is None:
+            return "primary embedder failed and no local fallback vectors are installed"
+    if get_search_store(embedder) is None:
+        return (f"no vector store matches the {active_backend_name()} embedder "
+                f"(dim {embedder.dim}); run the embedding script first")
+    return None
 
 
 @app.post("/auth/login", response_model=TokenResponse)
@@ -210,48 +259,60 @@ def auth_login(req: LoginRequest):
     return login(req)
 
 
+@app.post("/auth/refresh", response_model=TokenResponse)
+def auth_refresh(user: User = Depends(current_user)):
+    """Issue a fresh token for a still-valid one."""
+    return TokenResponse(access_token=create_access_token(user.username, user.role))
+
+
 @app.get("/search", response_model=SearchResponse)
 def api_search(
     q: str = Query(..., description="Search query"),
     mode: str = Query("hybrid", pattern="^(hybrid|semantic|keyword)$"),
     top: int = Query(10, ge=1, le=100),
-    _user: str = Depends(require_auth),
+    user: User = Depends(current_user),
 ):
-    vertex_store = get_vertex_store()
-    local_store = get_local_store()
+    enforce(search_limiter, user)
     embedder = get_embedder_instance()
-    total = vertex_store.count()
-
-    # Determine which store to use for semantic search based on what's ingested
-    primary_store = get_search_store(embedder)
+    store = get_search_store(embedder)
+    local_store = get_local_store()
+    total = (store or get_vertex_store()).count()
 
     phrases = extract_phrases(q)
 
-    if mode == "semantic":
-        # Quoted phrases are a hard filter here too (issue #10).
-        allowed = phrase_filter_ids(primary_store, q)
-        if allowed is not None and not allowed:
-            results = []
+    if mode != "keyword":
+        reason = semantic_unavailable_reason(embedder)
+        if reason:
+            raise HTTPException(status_code=503, detail=f"Semantic search unavailable: {reason}")
+
+    try:
+        if mode == "semantic":
+            # Quoted phrases are a hard filter here too (issue #10).
+            allowed = phrase_filter_ids(store, q)
+            if allowed is not None and not allowed:
+                results = []
+            else:
+                results = semantic_search(
+                    store, q, top_k=top,
+                    embedder=embedder, fallback_store=local_store,
+                    allowed_ids=allowed,
+                )
+        elif mode == "keyword":
+            results = keyword_search(store or get_vertex_store(), q, top_k=top)
         else:
-            results = semantic_search(
-                primary_store, q, top_k=top,
+            results = hybrid_search(
+                store, q, top_k=top,
                 embedder=embedder, fallback_store=local_store,
-                allowed_ids=allowed,
             )
-    elif mode == "keyword":
-        results = keyword_search(vertex_store, q, top_k=top)
-    else:
-        results = hybrid_search(
-            primary_store, q, top_k=top,
-            embedder=embedder, fallback_store=local_store,
-        )
+    except RuntimeError as e:
+        # the embedder answered with an error (bad key, no credit, network)
+        raise HTTPException(status_code=503, detail=f"Embedding failed: {e}")
 
     # Detect which backend was actually used
-    backend_used = "unknown"
     if isinstance(embedder, AutoEmbedder):
         backend_used = "vertex" if embedder.primary_healthy else "local"
     else:
-        backend_used = type(embedder).__name__.lower().replace("embedder", "")
+        backend_used = active_backend_name()
 
     return SearchResponse(
         query=q,
@@ -266,9 +327,9 @@ def api_search(
 @app.get("/documents/{doc_id}")
 def api_get_document(
     doc_id: int,
-    _user: str = Depends(require_auth),
+    _user: User = Depends(current_user),
 ):
-    store = get_vertex_store()
+    store = get_search_store(get_embedder_instance()) or get_vertex_store()
     doc = store.get_document(doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -276,10 +337,7 @@ def api_get_document(
 
 
 @app.get("/stats")
-def api_stats(_user: str = Depends(require_auth)):
-    vertex_store = get_vertex_store()
-    local_store = get_local_store()
-
+def api_stats(_user: User = Depends(current_user)):
     def _vec_info(store: DocStore) -> dict:
         try:
             if store.has_vectors:
@@ -290,34 +348,43 @@ def api_stats(_user: str = Depends(require_auth)):
             pass
         return {"has_vectors": False, "dim": store.dim, "size_mb": 0}
 
+    store = get_vertex_store()
     return {
-        "total_documents": vertex_store.count(),
+        "total_documents": store.count(),
         "db_size_mb": (
-            round(vertex_store.db_path.stat().st_size / (1024 * 1024), 2)
-            if vertex_store.db_path.exists() else 0
+            round(store.db_path.stat().st_size / (1024 * 1024), 2)
+            if store.db_path.exists() else 0
         ),
-        "vertex": _vec_info(vertex_store),
-        "local": _vec_info(local_store),
+        "active_backend": active_backend_name(),
+        "vertex": _vec_info(get_vertex_store()),
+        "local": _vec_info(get_local_store()),
+        "openai": _vec_info(get_openai_store()),
     }
 
 
 @app.post("/analyze", response_model=AnalyzeResponse)
 def api_analyze(
     req: AnalyzeRequest,
-    _user: str = Depends(require_auth),
+    user: User = Depends(current_user),
 ):
+    enforce(analyze_limiter, user)
     if not DEEPSEEK_API_KEY:
         raise HTTPException(status_code=500, detail="DEEPSEEK_API_KEY not configured")
 
-    vertex_store = get_vertex_store()
     local_store = get_local_store()
     embedder = get_embedder_instance()
+    reason = semantic_unavailable_reason(embedder)
+    if reason:
+        raise HTTPException(status_code=503, detail=f"Semantic search unavailable: {reason}")
     primary_store = get_search_store(embedder)
 
-    results = hybrid_search(
-        primary_store, req.query, top_k=req.top_k,
-        embedder=embedder, fallback_store=local_store,
-    )
+    try:
+        results = hybrid_search(
+            primary_store, req.query, top_k=req.top_k,
+            embedder=embedder, fallback_store=local_store,
+        )
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=f"Embedding failed: {e}")
 
     if not results:
         return AnalyzeResponse(
@@ -404,8 +471,8 @@ class ShareResponse(BaseModel):
 
 
 @app.post("/share", response_model=ShareResponse)
-def api_share(req: ShareRequest, _user: str = Depends(require_auth)):
-    """Save search + analysis as a shareable permalink."""
+def api_share(req: ShareRequest, _user: User = Depends(require_admin)):
+    """Save search + analysis as a shareable permalink (admins only)."""
     slug = secrets.token_hex(4)  # 8-char random hex
 
     # Build a self-contained HTML page
@@ -429,8 +496,19 @@ def api_share(req: ShareRequest, _user: str = Depends(require_auth)):
 
 
 @app.get("/share/{slug}")
-def api_get_share(slug: str):
-    """Serve a previously shared permalink."""
+def api_get_share(request: Request, slug: str):
+    """Serve a previously shared permalink.
+
+    Public when SHARE_PUBLIC is not "0". With SHARE_PUBLIC=0 a bearer token is
+    required, so a test deployment can keep its shared pages private.
+    """
+    if os.environ.get("SHARE_PUBLIC", "1") == "0":
+        auth = request.headers.get("authorization", "") if request else ""
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else None
+        from .auth import API_KEY, ALLOW_STATIC_KEY, verify_token
+        ok = bool(token) and ((ALLOW_STATIC_KEY and API_KEY and token == API_KEY) or verify_token(token))
+        if not ok:
+            raise HTTPException(status_code=401, detail="Authentication required for shared pages")
     # Sanitize slug to prevent path traversal
     safe = ''.join(c for c in slug if c.isalnum())
     if safe != slug:
@@ -442,18 +520,41 @@ def api_get_share(slug: str):
 
 
 @app.get("/health")
-def health():
-    vertex_store = get_vertex_store()
-    local_store = get_local_store()
+def health(probe: int = 0):
+    """Report the state of the active embedder and its vector store.
+
+    `probe=1` makes one small embedding call and reports whether it answered, so
+    "ready" means the embedder actually works, not that a file exists.
+    """
     embedder = get_embedder_instance()
-    backend = type(embedder).__name__.lower().replace("embedder", "")
-    return {
+    backend = active_backend_name()
+    store = get_search_store(embedder)
+    doc_store = store or get_vertex_store()
+    out = {
         "status": "ok",
-        "documents": vertex_store.count(),
-        "vertex_ready": vertex_store.has_vectors,
-        "local_ready": local_store.has_vectors,
+        "documents": doc_store.count(),
         "backend": backend,
+        "model": getattr(embedder, "model", None),
+        "embedder_dim": embedder.dim,
+        "store": store.vec_path.name if store else None,
+        "vectors_rows": int(store.vectors.shape[0]) if store and store.has_vectors else 0,
+        "dim_match": bool(store and store.dim == embedder.dim),
+        "embedder_available": bool(getattr(embedder, "available", True)),
     }
+    if probe:
+        import time as _time
+        t0 = _time.time()
+        try:
+            vec = embedder.embed_query("health probe")
+            out["probe"] = {"embed_ok": True, "dim": int(vec.shape[0]),
+                            "ms": round((_time.time() - t0) * 1000, 1)}
+        except Exception as e:
+            # /health is unauthenticated: report the reason, not the upstream
+            # body, which can echo a masked key or account details.
+            reason = str(e).split(": {")[0].split("You can find")[0].strip()[:160]
+            out["probe"] = {"embed_ok": False, "error": reason,
+                            "ms": round((_time.time() - t0) * 1000, 1)}
+    return out
 
 
 # ── Share template & helpers ───────────────────────────────────────

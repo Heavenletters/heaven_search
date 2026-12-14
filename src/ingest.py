@@ -83,27 +83,39 @@ def ingest_batch(
     print(f"  ✓ Stored {len(ids)} documents (IDs: {ids[0]} — {ids[-1]})")
 
 
-def main():
-    if len(sys.argv) < 2:
-        print("Usage: python -m src.ingest <json_file> [json_file ...] [--backend vertex|local|minilm]")
-        print("       python -m src.ingest data/batch_*.json --backend vertex")
-        sys.exit(1)
+SUFFIX = {"vertex": "vertex", "openai": "openai", "local": "local", "minilm": "local"}
 
-    # Parse backend flag
-    args = sys.argv[1:]
-    backend = "vertex"
-    paths_args = []
-    for arg in args:
-        if arg.startswith("--backend="):
-            backend = arg.split("=", 1)[1]
-        elif arg == "--backend":
-            backend = "vertex"  # handled below
-        else:
-            paths_args.append(arg)
+
+def main():
+    import argparse
+    import os
+
+    ap = argparse.ArgumentParser(description="Ingest Heavenletters from JSON batches")
+    ap.add_argument("files", nargs="+", help="batch JSON files or glob patterns")
+    ap.add_argument("--backend", default=os.environ.get("EMBEDDING_BACKEND", "vertex"),
+                    choices=sorted(SUFFIX))
+    ap.add_argument("--data-dir", default="data")
+    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--allow-existing", action="store_true",
+                    help="append to a docs.db that already has rows (external_id is "
+                         "INSERT OR IGNORE, so a repeated id would still append a "
+                         "vector and shift every row after it)")
+    args = ap.parse_args()
+
+    backend = args.backend
+    dim = get_dim(backend)
+    store = DocStore(args.data_dir, dim=dim, vec_suffix=SUFFIX[backend])
+
+    existing = store.count()
+    if existing and not args.allow_existing:
+        print(f"refusing: {store.db_path} already holds {existing} documents.\n"
+              f"  Build the corpus into a fresh data directory, or pass --allow-existing\n"
+              f"  only when you know every external_id is new.", file=sys.stderr)
+        sys.exit(2)
 
     # Expand glob patterns
     paths: list[Path] = []
-    for arg in paths_args:
+    for arg in args.files:
         expanded = sorted(Path().glob(arg))
         if expanded:
             paths.extend(expanded)
@@ -112,37 +124,28 @@ def main():
             if p.exists():
                 paths.append(p)
             else:
-                print(f"  ⚠ file not found: {arg}")
+                print(f"  warning: file not found: {arg}", file=sys.stderr)
 
     if not paths:
-        print("No valid files found.")
+        print("No valid files found.", file=sys.stderr)
         sys.exit(1)
-
-    dim = get_dim(backend)
-    vec_suffix = "vertex" if backend == "vertex" else "local"
-    store = DocStore("data", dim=dim, vec_suffix=vec_suffix)
 
     print(f"Backend: {backend} ({dim}-dim)")
     print(f"Vector file: {store.vec_path}")
     print(f"Database: {store.db_path}")
-    print(f"Documents before: {store.count()}")
-
-    # Clear old vectors when re-ingesting — dimensions may have changed
-    if store.has_vectors:
-        store.clear_vectors()
-        print(f"Cleared old vectors from {store.vec_path.name}")
+    print(f"Documents before: {existing}")
     print()
 
     for path in paths:
         print(f"Processing: {path.name}")
         try:
             docs = load_batch(path)
-            ingest_batch(store, docs, backend=backend)
+            ingest_batch(store, docs, batch_size=args.batch_size, backend=backend)
         except Exception as e:
-            print(f"  ✗ Error: {e}")
+            print(f"  error: {e}", file=sys.stderr)
             import traceback
             traceback.print_exc()
-            continue
+            sys.exit(1)
 
     print(f"\nDocuments after: {store.count()}")
     store.close()

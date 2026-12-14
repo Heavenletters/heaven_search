@@ -1,4 +1,4 @@
-.PHONY: install test dev build up down shell ingest ingest-vertex ingest-local password query
+.PHONY: install test test-auth dev build up down shell ingest ingest-vertex ingest-openai ingest-local embed-openai password user export-d5 query
 
 # Load .env if it exists
 ifneq (,$(wildcard ./.env))
@@ -17,11 +17,11 @@ install:
 
 # Run the end-to-end test
 test:
-	./venv/bin/python scripts/test_e2e.py
+	./venv/bin/python scripts/test_auth.py
 
 # Start API server in development mode
 dev:
-	HEAVEN_API_KEY=dev-key ./venv/bin/uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
+	HEAVEN_API_KEY=dev-key ALLOW_STATIC_API_KEY=1 ./venv/bin/uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
 
 # Docker
 build:
@@ -43,6 +43,20 @@ shell:
 ingest-vertex:
 	./venv/bin/python -m src.ingest $(FILES) --backend vertex
 
+# Ingest with OpenAI embeddings (needs OPENAI_API_KEY)
+# Usage: make ingest-openai FILES="data/corpus/d5-*/batch-*.json"
+ingest-openai:
+	./venv/bin/python -m src.ingest $(FILES) --backend openai
+
+# Embed rows already in docs.db with OpenAI (resumable)
+embed-openai:
+	./venv/bin/python scripts/embed_openai_from_db.py
+
+# Export the published English letters from the Drupal 5 database
+# Usage: make export-d5 OUT=data/corpus/d5-$(shell date +%Y%m%d) COMPARE=data/docs.db
+export-d5:
+	./venv/bin/python scripts/export_d5_corpus.py --out $(or $(OUT),data/corpus/d5-export) $(if $(COMPARE),--compare $(COMPARE))
+
 # Ingest with local bge-base-en-v1.5 (~438MB download, 768-dim)
 # Usage: make ingest-local FILES="data/batch_*.json"
 ingest-local:
@@ -60,7 +74,12 @@ ingest:
 
 # ── Utilities ───────────────────────────────────────────────────────
 
-# Generate a password hash for the admin user
+# Add or update an account in users.json
+# Usage: make user U=san R=admin
+user:
+	./venv/bin/python scripts/hash_password.py --user $(or $(U),admin) --role $(or $(R),admin) --file users.json
+
+# Legacy: print a bcrypt hash
 password:
 	@read -p "Admin password: " PASS; \
 	./venv/bin/python scripts/hash_password.py "$$PASS"

@@ -73,6 +73,7 @@ class DocStore:
         self.data_dir.mkdir(parents=True, exist_ok=True)
 
         self.db_path = self.data_dir / "docs.db"
+        self.vec_suffix = vec_suffix
         self.vec_path = self.data_dir / f"embeddings_{vec_suffix}.npy"
         self._legacy_path = self.data_dir / "embeddings.npy"
 
@@ -110,7 +111,10 @@ class DocStore:
         """
         if self._vectors is None:
             path = self.vec_path
-            if not path.exists() and self._legacy_path.exists():
+            # The legacy file is the old local (MiniLM) store; only the local
+            # suffix may read it. An `openai` store must never mistake a 384-dim
+            # legacy file for its own vectors.
+            if not path.exists() and self.vec_suffix == "local" and self._legacy_path.exists():
                 path = self._legacy_path
 
             if path.exists():
@@ -132,9 +136,13 @@ class DocStore:
     @property
     def has_vectors(self) -> bool:
         """Whether this backend has ingested embeddings."""
-        return (
-            (self.vec_path.exists() and self.vec_path.stat().st_size > 0)
-            or (self._legacy_path.exists() and self._legacy_path.stat().st_size > 0)
+        if self.vec_path.exists() and self.vec_path.stat().st_size > 0:
+            return True
+        # legacy embeddings.npy belongs to the local store only
+        return bool(
+            self.vec_suffix == "local"
+            and self._legacy_path.exists()
+            and self._legacy_path.stat().st_size > 0
         )
 
     def _detect_dim(self, vec_suffix: str = "") -> int | None:
