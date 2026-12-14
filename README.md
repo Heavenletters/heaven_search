@@ -180,7 +180,14 @@ server filesystem:
 
 - `HEAVEN_API_KEY` is honoured only when `ALLOW_STATIC_API_KEY=1`; off by default
   so a deployment cannot accept a known key like `dev-key`.
-- `SHARE_PUBLIC=0` makes `/share/{slug}` require a bearer token.
+- **Share links**: creation is admin-only. The slug is 128 random bits, so the
+  link itself is the capability. `SHARE_PUBLIC=0` makes `/share/{slug}` require a
+  bearer token (usable from curl, not from a browser navigation). Set
+  `PUBLIC_BASE_URL=https://your.domain` when the API should hand back an absolute
+  URL; left empty it returns `/share/<slug>` and the UI resolves it against the
+  page origin, which carries the scheme, so an HTTPS deployment gets HTTPS links
+  with no configuration. Over plain http the browser clipboard API is
+  unavailable, so the share toast shows the link in a selectable field instead.
 - Rate limits per user: `/search` 120 per minute, `/analyze` 10 per hour
   (`RATE_SEARCH_PER_MIN`, `RATE_ANALYZE_PER_HOUR`). In-process; they reset on restart.
 - The server refuses to start with a placeholder or short `HEAVEN_JWT_SECRET`, or

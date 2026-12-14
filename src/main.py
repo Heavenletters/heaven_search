@@ -484,6 +484,9 @@ class ShareRequest(BaseModel):
     analysis: str = ""
     sources: list[dict] = []
     backend: str = ""
+    model: str = ""
+    requested_model: str = ""
+    api: str = ""
 
 
 class ShareResponse(BaseModel):
@@ -491,14 +494,29 @@ class ShareResponse(BaseModel):
     slug: str
 
 
+def public_base_url() -> str:
+    """Base URL for links handed out by the API, e.g. https://search.example.org.
+
+    Empty by default, in which case share URLs are relative and the browser
+    resolves them against its own origin (which carries the scheme, so an
+    HTTPS deployment gets https URLs with no configuration). Set it when a
+    non-browser caller needs an absolute URL, or when the public origin differs
+    from the one the app is reached on.
+    """
+    return os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+
+
 @app.post("/share", response_model=ShareResponse)
 def api_share(req: ShareRequest, _user: User = Depends(require_admin)):
     """Save search + analysis as a shareable permalink (admins only)."""
-    slug = secrets.token_hex(4)  # 8-char random hex
+    # 128 bits: the slug is the capability for a public share link, so it must
+    # not be guessable (the old 8-char slug was 32 bits).
+    slug = secrets.token_hex(16)
 
     # Build a self-contained HTML page
     results_html = _build_results_html(req.results, req.backend, req.query)
-    analysis_html = _build_analysis_html(req.analysis, req.sources)
+    analysis_html = _build_analysis_html(req.analysis, req.sources, req.model,
+                                         req.requested_model, req.api)
 
     page = SHARE_TEMPLATE.format(
         query=req.query,
@@ -513,7 +531,9 @@ def api_share(req: ShareRequest, _user: User = Depends(require_admin)):
     with open(path, "w") as f:
         f.write(page)
 
-    return ShareResponse(url=f"/share/{slug}", slug=slug)
+    base = public_base_url()
+    url = f"{base}/share/{slug}" if base else f"/share/{slug}"
+    return ShareResponse(url=url, slug=slug)
 
 
 @app.get("/share/{slug}")
@@ -634,11 +654,19 @@ def _build_results_html(results: list[dict], backend: str, query: str = "") -> s
     return "\n".join(parts)
 
 
-def _build_analysis_html(analysis: str, sources: list[dict]) -> str:
+def _build_analysis_html(analysis: str, sources: list[dict], model: str = "",
+                         requested_model: str = "", api: str = "") -> str:
     """Build analysis section with sources as HTML, raw markdown for JS rendering."""
     if not analysis:
         return ""
     parts = ['<div id="analyze-result">', '<h3>Analysis</h3>']
+    if model:
+        via = (f'<div class="analyze-via">Analysis via <strong>{_html_escape(model)}</strong>'
+               + (f' · {_html_escape(api)}' if api else '')
+               + (f' <span class="muted">(requested {_html_escape(requested_model)})</span>'
+                  if requested_model and requested_model != model else '')
+               + '</div>')
+        parts.append(via)
     if sources:
         src_links = []
         for s in sources:
@@ -746,6 +774,10 @@ SHARE_TEMPLATE = '''<!DOCTYPE html>
     padding-left: 1rem; opacity: 0.75; margin: 0.75rem 0;
     font-style: italic; font-family: 'EB Garamond', serif;
   }}
+  .analyze-via {{
+    font-size: 0.85rem; color: var(--charcoal); opacity: 0.7; margin: -0.5rem 0 1rem;
+  }}
+  .analyze-via .muted {{ opacity: 0.75; }}
   .source-list {{
     margin-bottom: 1.25rem; padding-bottom: 1rem;
     border-bottom: 1px solid var(--beige); font-size: 0.95rem; opacity: 0.75;

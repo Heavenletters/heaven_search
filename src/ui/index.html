@@ -457,15 +457,21 @@
     z-index: 100; max-width: 500px; width: calc(100% - 3rem);
     animation: toast-in 0.25s ease;
   }
-  @keyframes toast-in {{ from {{ opacity: 0; transform: translateX(-50%) translateY(12px); }} }}
-  .share-toast .url {{
+  @keyframes toast-in { from { opacity: 0; transform: translateX(-50%) translateY(12px); } }
+  .share-toast .url {
     font-family: monospace; font-size: 0.85rem;
     color: var(--ab-standard); word-break: break-all;
     margin-bottom: 0.5rem;
-  }}
-  .share-toast .msg {{
+  }
+  .share-toast input.share-url {
+    width: 100%; font-family: monospace; font-size: 0.85rem;
+    color: var(--ab-standard); background: var(--cream);
+    border: 1px solid var(--beige); border-radius: 0.35rem;
+    padding: 0.45rem 0.6rem; margin-bottom: 0.5rem;
+  }
+  .share-toast .msg {
     font-size: 0.85rem; color: var(--charcoal); opacity: 0.7;
-  }}
+  }
 </style>
 </head>
 <body>
@@ -728,7 +734,8 @@ async function doAnalyze(query, topK) {
       throw new Error(d.detail || 'Analysis failed');
     }
     const d = await r.json();
-    lastAnalysis = { analysis: d.analysis, sources: d.sources || [] };
+    lastAnalysis = { analysis: d.analysis, sources: d.sources || [],
+      model: d.model || '', requested_model: d.requested_model || '', api: d.api || '' };
 
     let html = '<h3>Analysis</h3>';
 
@@ -782,31 +789,55 @@ async function doShare() {
         query: lastQuery, mode: lastMode, results: lastResults,
         analysis: lastAnalysis ? lastAnalysis.analysis : '',
         sources: lastAnalysis ? lastAnalysis.sources : [],
+        model: lastAnalysis ? (lastAnalysis.model || '') : '',
+        requested_model: lastAnalysis ? (lastAnalysis.requested_model || '') : '',
+        api: lastAnalysis ? (lastAnalysis.api || '') : '',
         backend: lastBackend
       })
     });
     const d = await r.json();
-    const url = window.location.origin + d.url;
-    await navigator.clipboard.writeText(url);
-    showShareToast(url);
+    if (!r.ok) throw new Error(d.detail || ('Share failed (' + r.status + ')'));
+    // The API may already give an absolute URL (PUBLIC_BASE_URL); otherwise
+    // resolve against this origin, which carries the scheme (http on a LAN test
+    // host, https in production).
+    const url = /^https?:\/\//.test(d.url) ? d.url : (window.location.origin + d.url);
+    let copied = false;
+    try {
+      // Only available in a secure context (https, or localhost).
+      await navigator.clipboard.writeText(url);
+      copied = true;
+    } catch (e) { copied = false; }
+    showShareToast(url, copied);
   } catch(e) {
     btn.textContent = 'Share';
     btn.style.opacity = '1';
+    showShareToast('', false, e.message || 'Share failed');
   }
 }
 
-function showShareToast(url) {
-  // Remove existing toast
+function showShareToast(url, copied, error) {
   const old = document.querySelector('.share-toast');
   if (old) old.remove();
 
   const toast = document.createElement('div');
   toast.className = 'share-toast';
-  toast.innerHTML = '<div class="url">' + esc(url) + '</div><div class="msg">Link copied to clipboard</div>';
+
+  if (error) {
+    toast.innerHTML = '<div class="msg">' + esc(error) + '</div>';
+  } else {
+    // Always show the link in a selectable field: the clipboard API is not
+    // available over plain http on a LAN address.
+    toast.innerHTML =
+      '<input class="share-url" readonly value="' + esc(url) + '" onclick="this.select()">' +
+      '<div class="msg">' + (copied ? 'Link copied to clipboard'
+                                     : 'Copy this link (clipboard is unavailable over http)') + '</div>';
+    const input = toast.querySelector('input');
+    if (input) { input.focus(); input.select(); }
+  }
   document.body.appendChild(toast);
 
   const btn = document.getElementById('share-btn');
-  btn.textContent = '✓ Shared';
+  if (!error) { btn.textContent = '✓ Shared'; }
   btn.style.opacity = '1';
 
   setTimeout(() => {
@@ -814,7 +845,7 @@ function showShareToast(url) {
     toast.style.transition = 'opacity 0.3s';
     setTimeout(() => toast.remove(), 300);
     btn.textContent = 'Share';
-  }, 3500);
+  }, 9000);
 }
 
 // ═══ Helpers ═══════════════════════════════════════════════════════
