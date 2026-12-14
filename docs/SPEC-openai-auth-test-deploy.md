@@ -228,7 +228,7 @@ the running d5 database on 2026-12-14:
 |---|---|
 | Letters | 6,620 published English (6,628 exist, 8 unpublished) |
 | Schema | `localizernode.language = 'eng'` (the older exporter uses `locale`) |
-| Changed vs the old corpus (after whitespace normalisation) | 602 of 6,619 |
+| Changed vs the old corpus (after whitespace normalisation) | 649 of 6,619 (5,970 identical) |
 | Titles changed | 18 |
 | Metadata changed (publish number / date / permalink) | 64 |
 | One letter replaced | publish #3585 is now nid 21486, was 21093 |
